@@ -1,9 +1,9 @@
 .class public Lcom/samsung/android/allshare/media/MediaServiceProvider;
-.super Ljava/lang/Object;
+.super Lcom/samsung/android/allshare/ServiceProvider;
 
 .method public constructor <init>()V
     .locals 0
-    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+    invoke-direct {p0}, Lcom/samsung/android/allshare/ServiceProvider;-><init>()V
     return-void
 .end method
 
