@@ -84,6 +84,7 @@ for d in smali_dirs:
             p = os.path.join(dp, f)
             t = open(p, errors='ignore').read()
             orig = t
+            t = t.replace('LOCALIZED_NATURAL', 'LOCALIZED')
             t = SEM_FIELD.sub(
                 lambda m: (f"{m.group('indent')}const/4 {m.group('reg')}, 0x0"
                            if m.group('obj') else
