@@ -77,11 +77,10 @@ jobs:
             sleep 20
             adb exec-out screencap -p > smoke.png
             adb logcat -d > logcat.txt
-            PID=$(adb shell pidof com.sec.android.app.music || true)
             grep -A 40 "FATAL EXCEPTION" logcat.txt || true
-            if [ -z "$PID" ]; then echo "FAIL: process dead after launch"; exit 1; fi
+            adb shell pidof com.sec.android.app.music || { echo "FAIL: process dead after launch"; exit 1; }
             if grep -q "FATAL EXCEPTION" logcat.txt; then echo "FAIL: crash in logcat"; exit 1; fi
-            echo "OK: alive after 20s, pid $PID"
+            echo "OK: alive after 20s"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
