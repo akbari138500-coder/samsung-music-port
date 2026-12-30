@@ -19,6 +19,11 @@ s = s.replace('<uses-library android:name="com.samsung.device" android:required=
               '<uses-library android:name="com.samsung.device" android:required="false"/>')
 s = re.sub(r'(<uses-feature android:name="com\.samsung[^"]*")/>', r'\1 android:required="false"/>', s)
 open(manifest, 'w').write(s)
+yml = os.path.join(root, 'apktool.yml')
+if os.path.exists(yml):
+    y = open(yml).read()
+    y = re.sub(r'targetSdkVersion:.*', 'targetSdkVersion: 34', y)
+    open(yml, 'w').write(y)
 smali_dirs = sorted(d for d in os.listdir(root) if d.startswith('smali'))
 dest = os.path.join(root, smali_dirs[-1])
 shutil.copytree(os.path.join(os.path.dirname(__file__), 'stubs'),
