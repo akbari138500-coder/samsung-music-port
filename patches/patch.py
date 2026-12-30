@@ -23,6 +23,7 @@ yml = os.path.join(root, 'apktool.yml')
 if os.path.exists(yml):
     y = open(yml).read()
     y = re.sub(r'targetSdkVersion:.*', 'targetSdkVersion: 34', y)
+    y = re.sub(r'minSdkVersion:.*', 'minSdkVersion: 28', y)
     open(yml, 'w').write(y)
 smali_dirs = sorted(d for d in os.listdir(root) if d.startswith('smali'))
 dest = os.path.join(root, smali_dirs[-1])
