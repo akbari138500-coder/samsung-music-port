@@ -13,6 +13,7 @@ content://secmedia references in dex).
 """
 import os, re, shutil, sys
 root = sys.argv[1]
+OPTIMIZE = '--no-optimize' not in sys.argv[2:]
 manifest = os.path.join(root, 'AndroidManifest.xml')
 s = open(manifest).read()
 s = s.replace('<uses-library android:name="com.samsung.device" android:required="true"/>',
@@ -81,6 +82,53 @@ def fix_sem_field(m):
         return f'{indent}const-wide/16 {reg}, 0x0'
     return f'{indent}const/4 {reg}, 0x0'
 
+# --- Optimization (default; --no-optimize reproduces the original port) ---
+# Profile of the unoptimized port (39.9 MB): classes.dex 12.2 MB +
+# classes2.dex 10.0 MB stored uncompressed, resources.arsc 11.7 MB
+# (317 values dirs, ~140 locales), armeabi-v7a libs 0.63 MB compressed,
+# 4.19M smali .line debug directives, and Samsung's baseline.prof invalid
+# for the reassembled dex (checksum mismatch -> ignored by ART; the
+# workflow regenerates it with profgen against the final dex).
+# Safe wins, no feature/Persian loss:
+#  * drop values-<locale> except fa + en* (default + non-locale
+#    qualifiers kept: night/ldrtl/sw*/h*/w*/v*/density/land/round...)
+#  * drop non-arm64 native libs (target device is arm64)
+#  * strip smali debug directives (.line/.local/.source/.prologue...)
+#  * compress dex in the zip (extracted to vdex at install; arsc stays
+#    stored+aligned as Android 11+ requires), store .so uncompressed
+#    page-aligned with extractNativeLibs=false (mmap, no extraction)
+DEBUG_DIRECTIVE = re.compile(
+    r'^[ ]*\.(?:line \d+|local |end local|restart local|source |'
+    r'prologue|epilogue).*\n', re.M)
+LOCALE_DIR = re.compile(
+    r'^values-(?:b\+.*|([a-z]{2,3})(?:-r[A-Z]{2})?(?:-v\d+)?)$')
+if OPTIMIZE:
+    s = open(manifest).read()
+    s = s.replace('android:extractNativeLibs="true"',
+                  'android:extractNativeLibs="false"')
+    open(manifest, 'w').write(s)
+    if os.path.exists(yml):
+        y = open(yml).read()
+        y = y.replace('- dex\n', '- so\n')
+        open(yml, 'w').write(y)
+    removed_locales = 0
+    res = os.path.join(root, 'res')
+    for d in os.listdir(res):
+        m = LOCALE_DIR.match(d)
+        if m and (m.group(1) or '') not in ('fa', 'en'):
+            shutil.rmtree(os.path.join(res, d))
+            removed_locales += 1
+    removed_libs = []
+    lib = os.path.join(root, 'lib')
+    if os.path.isdir(lib):
+        for d in os.listdir(lib):
+            if d != 'arm64-v8a':
+                shutil.rmtree(os.path.join(lib, d))
+                removed_libs.append(d)
+    print(f'optimize: removed {removed_locales} locale dirs, '
+          f'lib dirs {removed_libs}, extractNativeLibs=false, '
+          f'dex compressed, .so stored')
+
 changed = 0
 for d in smali_dirs:
     for dp, _, fs in os.walk(os.path.join(root, d)):
@@ -98,6 +146,8 @@ for d in smali_dirs:
                            f"{sem_value(m.group('field'))}"), t)
             t = SEM_CALL.sub(fix_sem_call, t)
             t = SEM_FIELD_ACCESS.sub(fix_sem_field, t)
+            if OPTIMIZE:
+                t = DEBUG_DIRECTIVE.sub('', t)
             if t != orig:
                 open(p, 'w').write(t)
                 changed += 1

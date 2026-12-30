@@ -21,13 +21,44 @@ jobs:
           ./build-tools/apksigner verify --print-certs music.apk | grep -i samsung
       - name: Download apktool
         run: curl -sL -o apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar
-      - name: Decode, patch, rebuild
+      - name: Decode, patch, rebuild (unoptimized baseline + optimized)
         run: |
           java -jar apktool.jar d -f -o decoded music.apk
+          cp -a decoded decoded-unopt
+          python3 patches/patch.py decoded-unopt --no-optimize
+          java -jar apktool.jar b decoded-unopt -o unsigned-unopt.apk
+          ./build-tools/zipalign -f -p 4 unsigned-unopt.apk aligned-unopt.apk
           python3 patches/patch.py decoded
           java -jar apktool.jar b decoded -o unsigned.apk
+      - name: Regenerate baseline profile for optimized dex
+        run: |
+          # Samsung's baseline.prof is invalid for the reassembled dex
+          # (checksum mismatch, ART ignores it). Dump its rules against
+          # the original APK and re-emit them against the optimized dex.
+          PROFGEN=""
+          for c in "$ANDROID_HOME/cmdline-tools/latest/bin/profgen" \
+                   "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/profgen"; do
+            [ -x "$c" ] && PROFGEN="$c" && break
+          done
+          if [ -z "$PROFGEN" ]; then
+            curl -sL -o cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
+              && unzip -q cmdtools.zip && PROFGEN="$PWD/cmdline-tools/bin/profgen"
+          fi
+          echo "profgen: $PROFGEN"
+          if [ -x "$PROFGEN" ] \
+             && "$PROFGEN" dumpProfile -p ./decoded/assets/dexopt/baseline.prof -a ./music.apk -o ./baseline.txt \
+             && "$PROFGEN" bin ./baseline.txt -a ./unsigned.apk -o ./baseline-new.prof -om ./baseline-new.profm \
+             && python3 patches/inject_profile.py unsigned.apk with-profile.apk baseline-new.prof baseline-new.profm; then
+            echo "baseline profile regenerated: $(wc -l < baseline.txt) rules" | tee profile-status.txt
+            mv with-profile.apk unsigned.apk
+          else
+            echo "::error::baseline profile regeneration failed"
+            echo "baseline profile NOT regenerated" | tee profile-status.txt
+            exit 1
+          fi
           ./build-tools/zipalign -f -p 4 unsigned.apk aligned.apk
-      - name: Sign
+          ./build-tools/zipalign -c -p 4 aligned.apk && echo "zipalign OK"
+      - name: Sign both (same key; optimized is the deliverable)
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
           KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
@@ -39,15 +70,23 @@ jobs:
             PASS=smusicport
             echo "::warning::Ephemeral CI keystore; save port.jks artifact as KEYSTORE_B64 secret."
           fi
-          ./build-tools/apksigner sign --ks port.jks --ks-pass pass:$PASS --key-pass pass:$PASS --out SamsungMusic-16.2.47.3-port.apk aligned.apk
+          ./build-tools/apksigner sign --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --ks port.jks --ks-pass pass:$PASS --key-pass pass:$PASS --out SamsungMusic-16.2.47.3-port.apk aligned.apk
+          ./build-tools/apksigner sign --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --ks port.jks --ks-pass pass:$PASS --key-pass pass:$PASS --out SamsungMusic-16.2.47.3-unoptimized.apk aligned-unopt.apk
           ./build-tools/apksigner verify --verbose SamsungMusic-16.2.47.3-port.apk
           ./build-tools/aapt2 dump badging SamsungMusic-16.2.47.3-port.apk | head -4
-          sha256sum SamsungMusic-16.2.47.3-port.apk
+          ./build-tools/aapt2 dump configurations SamsungMusic-16.2.47.3-port.apk | grep -x fa
+          { echo "unoptimized bytes: $(stat -c%s SamsungMusic-16.2.47.3-unoptimized.apk)"
+            echo "optimized bytes:   $(stat -c%s SamsungMusic-16.2.47.3-port.apk)"
+            cat profile-status.txt
+            sha256sum SamsungMusic-16.2.47.3-port.apk SamsungMusic-16.2.47.3-unoptimized.apk
+          } | tee metrics.txt
       - uses: actions/upload-artifact@v4
         with:
           name: SamsungMusic-port
           path: |
             SamsungMusic-16.2.47.3-port.apk
+            SamsungMusic-16.2.47.3-unoptimized.apk
+            metrics.txt
             port.jks
   smoke:
     needs: build
@@ -61,7 +100,7 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Install, launch, watch for crash
+      - name: Startup before/after + launch smoke (optimized)
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
@@ -71,14 +110,39 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: |
-            adb install -r -g SamsungMusic-16.2.47.3-port.apk
+            PKG=com.sec.android.app.music
+            measure() {
+              LABEL="$1"; APK="$2"
+              echo "== $LABEL: $APK" | tee -a startup.txt
+              START=$(date +%s%3N)
+              adb install -r -g "$APK"
+              echo "install_ms=$(( $(date +%s%3N) - START ))" | tee -a startup.txt
+              ACT=$(adb shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER $PKG | tail -1 | tr -d '\r')
+              echo "activity=$ACT" | tee -a startup.txt
+              adb shell am start -W -n "$ACT" | grep -E 'TotalTime|WaitTime' | tee -a startup.txt
+              sleep 5; adb shell am force-stop $PKG; sleep 1
+              adb shell cmd package compile -m speed-profile -f $PKG || true
+              TIMES=""
+              for i in 1 2 3 4 5; do
+                T=$(adb shell am start -W -n "$ACT" | grep TotalTime | grep -o '[0-9]*' | tail -1)
+                echo "cold_start_${i}_ms=$T" | tee -a startup.txt
+                TIMES="$TIMES $T"
+                sleep 3; adb shell am force-stop $PKG; sleep 1
+              done
+              MED=$(echo $TIMES | tr ' ' '\n' | sort -n | sed -n 3p)
+              echo "${LABEL}_cold_start_median_ms=$MED" | tee -a startup.txt
+            }
+            : > startup.txt
+            measure unoptimized SamsungMusic-16.2.47.3-unoptimized.apk
+            measure optimized SamsungMusic-16.2.47.3-port.apk
+            cat startup.txt
             adb logcat -c
-            adb shell monkey -p com.sec.android.app.music -c android.intent.category.LAUNCHER 1
+            adb shell monkey -p $PKG -c android.intent.category.LAUNCHER 1
             sleep 20
             adb exec-out screencap -p > smoke.png
             adb logcat -d > logcat.txt
             grep -A 40 "FATAL EXCEPTION" logcat.txt || true
-            adb shell pidof com.sec.android.app.music || { echo "FAIL: process dead after launch"; exit 1; }
+            adb shell pidof $PKG || { echo "FAIL: process dead after launch"; exit 1; }
             if grep -q "FATAL EXCEPTION" logcat.txt; then echo "FAIL: crash in logcat"; exit 1; fi
             echo "OK: alive after 20s"
       - uses: actions/upload-artifact@v4
@@ -88,3 +152,4 @@ jobs:
           path: |
             smoke.png
             logcat.txt
+            startup.txt
